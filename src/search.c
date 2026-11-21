@@ -104,6 +104,9 @@ static void UpdatePv(Stack *ss, Move move) {
 static int Quiescence(Thread *thread, Stack *ss, int alpha, int beta) {
 
     Position *pos = &thread->pos;
+    if (TT_ENTRY_PREFETCH)
+        TTPrefetch(pos->key);
+
     MovePicker mp;
     ss->pv.length = 0;
 
@@ -274,6 +277,9 @@ static int AlphaBeta(Thread *thread, Stack *ss, int alpha, int beta, Depth depth
         return Quiescence(thread, ss, alpha, beta);
 
     Position *pos = &thread->pos;
+    if (TT_ENTRY_PREFETCH)
+        TTPrefetch(pos->key);
+
     MovePicker mp;
     ss->pv.length = 0;
     ss->doubleExtensions = (ss-1)->doubleExtensions;

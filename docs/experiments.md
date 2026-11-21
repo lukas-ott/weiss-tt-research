@@ -235,3 +235,25 @@ Run `scripts/analyze_experiments.py` on the result directory. The TT diagnostics
 section plots run means. The linked CSVs give the raw counts and denominators
 per run and per position. Occupancy is shared by both worker roles. A blank
 rate means its denominator was zero.
+
+## Exact-key TT prefetch at search entry
+
+Run this comparison separately on boba and kiloampere, inside the intended
+CPU allocation. Both binaries use the same source, the ordinary two-entry
+depth-and-age policy, 64 MiB and the existing move-time prefetches. Only the
+candidate also requests the final position's TT bucket at entry to Quiescence
+and to positive-depth AlphaBeta. It uses the existing read hint. An
+AlphaBeta call that delegates to Quiescence issues only the Quiescence hint.
+
+```bash
+WEISS_TT_ENTRY_PREFETCH=1 python3 scripts/run_experiments.py --dry-run
+WEISS_TT_ENTRY_PREFETCH=1 nohup python3 -u scripts/run_experiments.py > "tt-prefetch-$(hostname -s).out" 2>&1 < /dev/null &
+```
+
+The preset runs ten interleaved pairs each at 1 and 128 workers, depth 23.
+The host is included in the results directory name. The runner verifies the
+binary's reported switch and checks single-worker move, raw score and node
+count for each paired position. Use paired suite wall time within each host as
+the primary outcome. Interpret 128-worker timing alongside main-worker nodes.
+The run metadata includes CPU topology and allowed CPUs; check how many
+distinct physical cores those CPUs represent on each machine.

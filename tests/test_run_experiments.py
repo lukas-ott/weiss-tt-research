@@ -54,6 +54,34 @@ class TTDiagnosticsTests(unittest.TestCase):
             self.assertEqual("-DTT_DIAGNOSTICS" in line, "/candidate/" in line)
 
 
+class EntryPrefetchTests(unittest.TestCase):
+    def test_prefetch_preset_changes_only_candidate_build_flag(self):
+        result = subprocess.run([sys.executable, str(SCRIPT), "--dry-run"],
+                                env={**os.environ, "WEISS_TT_ENTRY_PREFETCH": "1"},
+                                capture_output=True, text=True, check=True)
+        builds = [shlex.split(line) for line in result.stdout.splitlines() if line.startswith("make ")]
+        self.assertEqual(len(builds), 2)
+        for build in builds:
+            candidate = "/candidate/" in build[-1]
+            self.assertEqual("-DTT_ENTRY_PREFETCH=1" in " ".join(build), candidate)
+            self.assertNotIn("-DTT_DIAGNOSTICS", " ".join(build))
+        self.assertEqual(builds[0][2], builds[1][2])
+        rows = [line for line in result.stdout.splitlines() if line.startswith("run=")]
+        for workers in [1, 128]:
+            for condition in ["candidate", "baseline"]:
+                self.assertEqual(sum(f"condition={condition} " in r and r.endswith(f"bench 23 {workers} 64")
+                                     for r in rows), 10)
+
+    def test_rejects_a_baseline_binary_for_candidate(self):
+        expected = dict(condition="candidate", threads=1, bucket_size=2,
+                        depth=4, hash_mb=4, cap_helpers=0)
+        with tempfile.TemporaryDirectory() as temp, patch.object(runner, "ENTRY_PREFETCH_TEST", True):
+            path = Path(temp, "raw.log")
+            path.write_text(log_text().replace(" cap_helpers", " entry_prefetch=0 cap_helpers"))
+            with self.assertRaisesRegex(ValueError, "Wrong prefetch"):
+                runner.parse_result(path, expected)
+
+
 class RoundRobinTests(unittest.TestCase):
     OPENINGS = [
         "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq -",

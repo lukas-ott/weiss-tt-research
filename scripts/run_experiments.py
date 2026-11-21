@@ -89,6 +89,20 @@ if TT_DIAGNOSTICS:
     BASELINE_GIT_REF = None
     SELFPLAY_ENABLED = False
 
+# Same-source comparison: add a read prefetch of the final bucket on search entry.
+ENTRY_PREFETCH_TEST = os.environ.get("WEISS_TT_ENTRY_PREFETCH", "0") == "1"
+if ENTRY_PREFETCH_TEST:
+    WEISS_DEFAULT.update(depth=23, threads=1, hash_mb=64, bucket_size=2,
+                         cap_helpers=0, rotate_root_moves=0, cpu_binding="none")
+    EXTRA_RUNS = [{"name": "threads-128", "threads": 128}]
+    REPETITIONS = 10
+    TIME_BUDGET_HOURS = 8
+    TIMEOUT_SECONDS = 600
+    host = re.sub(r"[^a-z0-9]+", "-", platform.node().split(".")[0].lower()).strip("-")
+    EXPERIMENT_SLUG = f"tt-entry-prefetch-depth23-{host or 'host'}"
+    BASELINE_GIT_REF = None
+    SELFPLAY_ENABLED = False
+
 # Set cpu_binding="physical" in an EXTRA_RUNS entry to pin candidate workers to
 # one allowed logical CPU per physical core on Linux. Default placement is inherited.
 # ==============================================================================
@@ -102,7 +116,7 @@ CONFIG_FIELDS = ["bucket_size", "depth", "threads", "hash_mb", "cap_helpers",
                  "rotate_root_moves", "cpu_binding"]
 RUN_FIELDS = ["run", "comparison_id", "condition", "config_name", "repetition",
               *CONFIG_FIELDS, "phase"]
-PROVENANCE_FIELDS = ["binary_sha256", "raw_log"]
+PROVENANCE_FIELDS = ["binary_sha256", "raw_log"] + (["entry_prefetch"] if ENTRY_PREFETCH_TEST else [])
 OVERALL = re.compile(r"^OVERALL:\s+(\d+)\s+ms\s+(\d+)\s+nodes\s+(\d+)\s+nps\s*$")
 AFFINITY_FIELDS = ["check", "bucket_size", "cap_helpers", "threads", "thread_index",
                    "expected_cpu", "running_cpu", "allowed_cpu_count", "allowed_cpus",
@@ -576,6 +590,9 @@ def parse_result(path, expected, physical_cpu_ids=None):
     string_fields = {"cpu_binding", "cpu_list"}
     config = {key: (value if key in string_fields else int(value))
               for key, value in configs[0].items()}
+    if ENTRY_PREFETCH_TEST:
+        if detailed or config.get("entry_prefetch") != int(expected["condition"] == "candidate"):
+            raise ValueError(f"Wrong prefetch or diagnostics build in {path}")
     config.setdefault("rotate_root_moves", 0)  # Older benchmark logs used the unrotated order.
     config.setdefault("cpu_binding", "none")
     config.setdefault("cpu_list", "none")
@@ -650,8 +667,10 @@ def parse_result(path, expected, physical_cpu_ids=None):
     return summary, positions
 
 
-def build_command(bucket, binary, cap_helpers=0, source_root=ROOT, diagnostics=False):
+def build_command(bucket, binary, cap_helpers=0, source_root=ROOT, diagnostics=False, entry_prefetch=False):
     flags = f"-DBENCH_CAP_HELPERS={cap_helpers}"
+    if entry_prefetch:
+        flags += " -DTT_ENTRY_PREFETCH=1"
     if diagnostics:
         flags += " -DTT_DIAGNOSTICS"
     return ["make", "-C", str(Path(source_root) / "src"), "basic", f"BUCKET_SIZE={bucket}",
@@ -934,22 +953,28 @@ def execute(plan, output_dir, deadline=None, physical_cpu_ids=None):
                                 if SELFPLAY_ENABLED else "disabled"),
             "Self-play CLI": find_fastchess() if SELFPLAY_ENABLED else "disabled",
         }
+        if ENTRY_PREFETCH_TEST:
+            settings["Search-entry bucket prefetch"] = "baseline off, candidate on, both retain move-time prefetch"
+            question = "Does adding an exact-key bucket prefetch at search entry reduce time to depth?"
+            hypothesis = "The added hint may hide memory latency when the earlier predicted bucket is inaccurate or cold."
+        elif TT_DIAGNOSTICS:
+            question = "How does bucket width affect TT replacements and useful hits as worker count increases?"
+            hypothesis = "Direct-mapped buckets may lose more reusable entries under parallel search."
+        else:
+            question = "How do changes in the current Weiss checkout affect time to depth, search work, moves and scores against the pinned source baseline?"
+            hypothesis = "The candidate may change runtime and search results; the direction and size of the effect are measured with matched baseline/candidate runs."
         write_experiment_md(
             output_dir,
-            title="Weiss paired benchmark experiment",
-            question=("How does bucket width affect TT replacements and useful hits as worker count increases?"
-                      if TT_DIAGNOSTICS else "How do changes in the current Weiss checkout affect time to depth, search work, moves and scores against the pinned source baseline?"),
-            hypothesis=("Direct-mapped buckets may lose more reusable entries under parallel search."
-                        if TT_DIAGNOSTICS else "The candidate may change runtime and search results; the direction and size of the effect are measured with matched baseline/candidate runs."),
+            title="Exact-key TT prefetch on search entry" if ENTRY_PREFETCH_TEST else "Weiss paired benchmark experiment",
+            question=question, hypothesis=hypothesis,
             settings=settings,
             controls=[
                 "Each baseline/candidate pair uses identical depth, threads, TT settings, and the same ordered 50 positions.",
                 "Each pair uses the baseline source specified above and the current checkout.",
                 f"Pair order is randomized with seed {ORDER_SEED}; searches run sequentially.",
                 *(["A short color-swapped self-play smoke check follows the benchmark."] if SELFPLAY_ENABLED else []),
-                "Physical binding pins candidate workers only; the pinned reference source does not contain this feature and remains unpinned.",
-                "CPU IDs come from the process's allowed cpuset and Linux physical-core topology; NUMA placement is otherwise unchanged.",
-                "Affinity verification runs as a separate untimed engine command and checks each worker's actual allowed CPU mask.",
+                *(["Candidate workers are pinned to distinct physical cores; the preflight checks actual masks when enabled."]
+                  if physical_cpu_ids else ["Both builds inherit CPU placement."]),
             ],
             source_commit=source["commit"], source_status=source["status"],
             binaries=built_binaries, status=state,
@@ -985,7 +1010,8 @@ def execute(plan, output_dir, deadline=None, physical_cpu_ids=None):
                     binary = output_dir / "bin" / condition / f"weiss-b{bucket}-cap{cap}"
                     binary.parent.mkdir(parents=True, exist_ok=True)
                     command = build_command(bucket, binary, cap, source_roots[condition],
-                                            diagnostics=TT_DIAGNOSTICS and condition == "candidate")
+                                            diagnostics=TT_DIAGNOSTICS and condition == "candidate",
+                                            entry_prefetch=ENTRY_PREFETCH_TEST and condition == "candidate")
                     commands.write(shlex.join(command) + "\n")
                     commands.flush()
                     print(f"Building {condition}: bucket size {bucket}, cap_helpers={cap}", flush=True)
@@ -1044,7 +1070,7 @@ def execute(plan, output_dir, deadline=None, physical_cpu_ids=None):
                 finished = utc_now()
                 process_wall_ns = time.monotonic_ns() - process_start
                 summary, rows = parse_result(raw, run, physical_cpu_ids)
-                if TT_DIAGNOSTICS and run["threads"] == 1:
+                if (TT_DIAGNOSTICS or ENTRY_PREFETCH_TEST) and run["threads"] == 1:
                     key = run["comparison_id"]
                     outcomes = [(r["bestmove"], r["raw_score"], r["nodes"]) for r in rows]
                     if key in single_worker_results:
@@ -1056,6 +1082,8 @@ def execute(plan, output_dir, deadline=None, physical_cpu_ids=None):
                         single_worker_results[key] = outcomes
                 summary["process_wall_ns"] = process_wall_ns
                 provenance = dict(binary_sha256=digest, raw_log=str(raw.relative_to(output_dir)))
+                if ENTRY_PREFETCH_TEST:
+                    provenance["entry_prefetch"] = int(run["condition"] == "candidate")
                 positions.writerows({**run, **row, **provenance} for row in rows)
                 position_file.flush()
                 runs.writerow({**run, **summary, **provenance, "started_utc": started,
@@ -1264,6 +1292,8 @@ def main():
     if (type(TIME_BUDGET_HOURS) not in (int, float) or not math.isfinite(TIME_BUDGET_HOURS)
             or not 0 < TIME_BUDGET_HOURS <= 24):
         raise ValueError("TIME_BUDGET_HOURS must be positive and at most 24 hours")
+    if ENTRY_PREFETCH_TEST and (TT_DIAGNOSTICS or args.round_robin or os.environ.get("WEISS_TT_VICTIM_TEST")):
+        parser.error("Run the entry-prefetch benchmark separately from TT diagnostics, victim tests or self-play")
     if args.round_robin is not None:
         run_round_robin(args.round_robin, args.dry_run)
         return
@@ -1298,7 +1328,8 @@ def main():
             source_root = (f"<baseline-worktree:{BASELINE_GIT_REF}>"
                            if condition == "baseline" and BASELINE_GIT_REF else ROOT)
             print(shlex.join(build_command(bucket, binary, cap, source_root,
-                                           diagnostics=TT_DIAGNOSTICS and condition == "candidate")))
+                                           diagnostics=TT_DIAGNOSTICS and condition == "candidate",
+                                            entry_prefetch=ENTRY_PREFETCH_TEST and condition == "candidate")))
         if CHECK_THREAD_AFFINITY:
             for bucket, cap, threads in affinity_check_specs(plan):
                 binary = Path('<run-directory>') / 'bin' / 'candidate' / f'weiss-b{bucket}-cap{cap}'

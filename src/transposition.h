@@ -24,6 +24,10 @@
 #include "types.h"
 
 
+#ifndef TT_ENTRY_PREFETCH
+#define TT_ENTRY_PREFETCH 0
+#endif
+
 #define HASH_MIN 2
 #define HASH_MAX ((int)(pow(2, 40) * sizeof(TTBucket) / (1024 * 1024))) // 40 could be set as high as 64
 #define HASH_DEFAULT 32
